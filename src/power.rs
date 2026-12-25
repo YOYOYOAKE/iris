@@ -1,5 +1,8 @@
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::System::Power::{
     PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest,
 };
@@ -12,6 +15,12 @@ use windows::Win32::System::Threading::{
     POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowRect,
+};
 
 /// Explicit named PowerRequest (`powercfg /requests` shows our exact reason string).
 /// Automatically clears DISPLAY request on Drop so it can never leak overnight.
@@ -118,4 +127,52 @@ pub fn is_workstation_locked() -> bool {
 pub fn lock_workstation() {
     let _ = unsafe { LockWorkStation() };
     let _ = PCWSTR::null();
+}
+
+/// Detect whether a fullscreen application or presentation is currently active.
+pub fn is_fullscreen_app_active() -> bool {
+    unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_BUSY
+                || state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || state == QUNS_PRESENTATION_MODE
+            {
+                return true;
+            }
+        }
+
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let len = GetClassNameW(fg, &mut cls);
+        if len > 0 {
+            let name = String::from_utf16_lossy(&cls[..len as usize]);
+            if matches!(
+                name.as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "IrisTrayClass"
+            ) {
+                return false;
+            }
+        }
+
+        let mut win_rc = RECT::default();
+        if GetWindowRect(fg, &mut win_rc).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let mon = mi.rcMonitor;
+        win_rc.left <= mon.left
+            && win_rc.top <= mon.top
+            && win_rc.right >= mon.right
+            && win_rc.bottom >= mon.bottom
+    }
 }

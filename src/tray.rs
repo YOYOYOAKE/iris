@@ -4,17 +4,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, InvalidateRect,
+    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
@@ -25,10 +26,11 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumThreadWindows, GetClassNameW,
+    GetCursorPos, GetMessageW, ModifyMenuW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, HMENU,
+    ICONINFO, MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_RBUTTONUP, WM_USER, WNDCLASSW,
 };
 
@@ -36,10 +38,29 @@ const WM_TRAYICON: u32 = WM_USER + 1;
 const WM_STATE_UPDATED: u32 = WM_USER + 2;
 
 const ID_STATUS: usize = 1001;
-const ID_MODE_FULL: usize = 1002;
-const ID_MODE_AWAKE_ONLY: usize = 1003;
-const ID_PAUSE_1H: usize = 1004;
-const ID_PROBE_NOW: usize = 1005;
+const ID_AWAKE_OFF: usize = 1010;
+const ID_AWAKE_15M: usize = 1011;
+const ID_AWAKE_30M: usize = 1012;
+const ID_AWAKE_60M: usize = 1013;
+const ID_AWAKE_120M: usize = 1014;
+const ID_AWAKE_180M: usize = 1015;
+const ID_LOCK_OFF: usize = 1020;
+const ID_LOCK_1M: usize = 1021;
+const ID_LOCK_3M: usize = 1022;
+const ID_LOCK_5M: usize = 1023;
+const ID_LOCK_10M: usize = 1024;
+const ID_LOCK_15M: usize = 1025;
+const ID_LOCK_20M: usize = 1026;
+const ID_LOCK_30M: usize = 1027;
+const ID_PAUSE_OFF: usize = 1030;
+const ID_PAUSE_15M: usize = 1031;
+const ID_PAUSE_30M: usize = 1032;
+const ID_PAUSE_1H: usize = 1033;
+const ID_PAUSE_2H: usize = 1034;
+const ID_PAUSE_3H: usize = 1035;
+const ID_PAUSE_INDEF: usize = 1036;
+const ID_PAUSE_FULLSCREEN: usize = 1037;
+const ID_PAUSE_CAM_BUSY: usize = 1038;
 const ID_OPEN_LOG: usize = 1006;
 const ID_AUTOSTART: usize = 1007;
 const ID_EXIT: usize = 1008;
@@ -54,13 +75,24 @@ pub enum IconKind {
     Paused,  // Grey: paused or locked
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PauseState {
+    None,
+    Until { until: Instant, minutes: u32 },
+    Indefinite,
+}
+
 pub struct SharedState {
     pub icon: IconKind,
     pub status_text: String,
     pub tooltip: String,
-    pub no_lock: bool,
-    pub paused_until: Option<Instant>,
-    pub probe_now: bool,
+    pub keep_awake: bool,
+    pub max_hold_min: f64,
+    pub auto_lock: bool,
+    pub absent_lock_sec: f64,
+    pub pause: PauseState,
+    pub pause_on_fullscreen: bool,
+    pub pause_on_camera_busy: bool,
     pub log_path: String,
     pub running: Arc<AtomicBool>,
     pub hwnd: isize,
@@ -68,13 +100,18 @@ pub struct SharedState {
 
 impl SharedState {
     pub fn is_paused(&mut self) -> bool {
-        if let Some(until) = self.paused_until {
-            if Instant::now() < until {
-                return true;
+        match self.pause {
+            PauseState::None => false,
+            PauseState::Indefinite => true,
+            PauseState::Until { until, .. } => {
+                if Instant::now() < until {
+                    true
+                } else {
+                    self.pause = PauseState::None;
+                    false
+                }
             }
-            self.paused_until = None;
         }
-        false
     }
 
     pub fn notify_ui(&self) {
@@ -213,9 +250,61 @@ struct TrayCtx {
     icon_absent: isize,
     icon_paused: isize,
     wm_taskbar_created: u32,
+    active_menu: Option<isize>,
 }
 
 static TRAY_CTX: std::sync::OnceLock<Mutex<Option<TrayCtx>>> = std::sync::OnceLock::new();
+
+fn pad_status_text(s: &str) -> String {
+    let width: usize = s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+    let target = 38usize;
+    if width >= target {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(target - width))
+    }
+}
+
+unsafe extern "system" fn repaint_menu_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    let mut cls = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) };
+    if len > 0 {
+        let name = String::from_utf16_lossy(&cls[..len as usize]);
+        if name == "#32768" {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+    }
+    BOOL(1)
+}
+
+fn update_active_menu_status() {
+    let (hmenu_raw, shared) = match TRAY_CTX.get() {
+        Some(m) => {
+            let g = m.lock().unwrap();
+            match g.as_ref() {
+                Some(c) => (c.active_menu, c.shared.clone()),
+                None => return,
+            }
+        }
+        None => return,
+    };
+    let Some(hmenu_raw) = hmenu_raw else { return };
+    let status = shared.lock().unwrap().status_text.clone();
+    let status_w = to_wide(&status);
+    unsafe {
+        let _ = ModifyMenuW(
+            HMENU(hmenu_raw as *mut _),
+            ID_STATUS as u32,
+            MF_BYCOMMAND | MF_STRING | MF_GRAYED,
+            ID_STATUS,
+            PCWSTR(status_w.as_ptr()),
+        );
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(repaint_menu_proc), LPARAM(0));
+    }
+}
 
 fn update_tray_icon(hwnd: HWND, modify: bool) {
     let lock = match TRAY_CTX.get() {
@@ -273,43 +362,169 @@ fn show_context_menu(hwnd: HWND) {
         }
     };
 
-    let (status_line, no_lock, is_paused) = {
+    let (
+        status_line,
+        keep_awake,
+        max_hold_min,
+        auto_lock,
+        absent_lock_sec,
+        pause_state,
+        pause_on_fullscreen,
+        pause_on_camera_busy,
+    ) = {
         let mut st = shared.lock().unwrap();
-        let paused = st.is_paused();
-        (st.status_text.clone(), st.no_lock, paused)
+        let _ = st.is_paused();
+        (
+            st.status_text.clone(),
+            st.keep_awake,
+            st.max_hold_min,
+            st.auto_lock,
+            st.absent_lock_sec,
+            st.pause,
+            st.pause_on_fullscreen,
+            st.pause_on_camera_busy,
+        )
     };
     let autostart = is_autostart_enabled();
 
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else { return };
-        let status_w = to_wide(&status_line);
+        let status_w = to_wide(&pad_status_text(&status_line));
         let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, ID_STATUS, PCWSTR(status_w.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        let m_full = to_wide("自动锁屏 + 防息屏");
-        let m_awake = to_wide("仅防息屏（不自动锁屏）");
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING | if !no_lock { MF_CHECKED } else { MF_UNCHECKED },
-            ID_MODE_FULL,
-            PCWSTR(m_full.as_ptr()),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING | if no_lock { MF_CHECKED } else { MF_UNCHECKED },
-            ID_MODE_AWAKE_ONLY,
-            PCWSTR(m_awake.as_ptr()),
-        );
+        if let Ok(sub_awake) = CreatePopupMenu() {
+            let off_w = to_wide("关闭");
+            let _ = AppendMenuW(
+                sub_awake,
+                MF_STRING | if !keep_awake { MF_CHECKED } else { MF_UNCHECKED },
+                ID_AWAKE_OFF,
+                PCWSTR(off_w.as_ptr()),
+            );
+            let _ = AppendMenuW(sub_awake, MF_SEPARATOR, 0, PCWSTR::null());
+            let awake_items: &[(usize, &str, f64)] = &[
+                (ID_AWAKE_15M, "无活动 15 分钟后息屏", 15.0),
+                (ID_AWAKE_30M, "无活动 30 分钟后息屏", 30.0),
+                (ID_AWAKE_60M, "无活动 1 小时后息屏", 60.0),
+                (ID_AWAKE_120M, "无活动 2 小时后息屏", 120.0),
+                (ID_AWAKE_180M, "无活动 3 小时后息屏", 180.0),
+            ];
+            for &(id, label, mins) in awake_items {
+                let checked = keep_awake && (max_hold_min - mins).abs() < 0.1;
+                let w = to_wide(label);
+                let _ = AppendMenuW(
+                    sub_awake,
+                    MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED },
+                    id,
+                    PCWSTR(w.as_ptr()),
+                );
+            }
+            let m_awake = to_wide("人在保持亮屏");
+            let _ = AppendMenuW(
+                hmenu,
+                MF_POPUP | if keep_awake { MF_CHECKED } else { MF_UNCHECKED },
+                sub_awake.0 as usize,
+                PCWSTR(m_awake.as_ptr()),
+            );
+        }
 
-        let pause_label = to_wide(if is_paused { "恢复检测" } else { "暂停 1 小时" });
-        let _ = AppendMenuW(hmenu, MF_STRING, ID_PAUSE_1H, PCWSTR(pause_label.as_ptr()));
+        if let Ok(sub_lock) = CreatePopupMenu() {
+            let off_w = to_wide("关闭");
+            let _ = AppendMenuW(
+                sub_lock,
+                MF_STRING | if !auto_lock { MF_CHECKED } else { MF_UNCHECKED },
+                ID_LOCK_OFF,
+                PCWSTR(off_w.as_ptr()),
+            );
+            let _ = AppendMenuW(sub_lock, MF_SEPARATOR, 0, PCWSTR::null());
+            let lock_items: &[(usize, &str, f64)] = &[
+                (ID_LOCK_1M, "离开 1 分钟后锁屏", 60.0),
+                (ID_LOCK_3M, "离开 3 分钟后锁屏", 180.0),
+                (ID_LOCK_5M, "离开 5 分钟后锁屏", 300.0),
+                (ID_LOCK_10M, "离开 10 分钟后锁屏", 600.0),
+                (ID_LOCK_15M, "离开 15 分钟后锁屏", 900.0),
+                (ID_LOCK_20M, "离开 20 分钟后锁屏", 1200.0),
+                (ID_LOCK_30M, "离开 30 分钟后锁屏", 1800.0),
+            ];
+            for &(id, label, secs) in lock_items {
+                let checked = auto_lock && (absent_lock_sec - secs).abs() < 0.1;
+                let w = to_wide(label);
+                let _ = AppendMenuW(
+                    sub_lock,
+                    MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED },
+                    id,
+                    PCWSTR(w.as_ptr()),
+                );
+            }
+            let m_lock = to_wide("离开自动锁屏");
+            let _ = AppendMenuW(
+                hmenu,
+                MF_POPUP | if auto_lock { MF_CHECKED } else { MF_UNCHECKED },
+                sub_lock.0 as usize,
+                PCWSTR(m_lock.as_ptr()),
+            );
+        }
+
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        let m_probe = to_wide("立即检测一次");
+        if let Ok(sub_pause) = CreatePopupMenu() {
+            let is_paused = pause_state != PauseState::None;
+            let off_w = to_wide("不暂停");
+            let _ = AppendMenuW(
+                sub_pause,
+                MF_STRING | if !is_paused { MF_CHECKED } else { MF_UNCHECKED },
+                ID_PAUSE_OFF,
+                PCWSTR(off_w.as_ptr()),
+            );
+            let pause_items: &[(usize, &str, PauseState)] = &[
+                (ID_PAUSE_15M, "暂停 15 分钟", PauseState::Until { until: Instant::now(), minutes: 15 }),
+                (ID_PAUSE_30M, "暂停 30 分钟", PauseState::Until { until: Instant::now(), minutes: 30 }),
+                (ID_PAUSE_1H, "暂停 1 小时", PauseState::Until { until: Instant::now(), minutes: 60 }),
+                (ID_PAUSE_2H, "暂停 2 小时", PauseState::Until { until: Instant::now(), minutes: 120 }),
+                (ID_PAUSE_3H, "暂停 3 小时", PauseState::Until { until: Instant::now(), minutes: 180 }),
+                (ID_PAUSE_INDEF, "持续暂停", PauseState::Indefinite),
+            ];
+            for &(id, label, kind) in pause_items {
+                let checked = match (pause_state, kind) {
+                    (PauseState::Until { minutes: a, .. }, PauseState::Until { minutes: b, .. }) => a == b,
+                    (PauseState::Indefinite, PauseState::Indefinite) => true,
+                    _ => false,
+                };
+                let w = to_wide(label);
+                let _ = AppendMenuW(
+                    sub_pause,
+                    MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED },
+                    id,
+                    PCWSTR(w.as_ptr()),
+                );
+            }
+            let m_pause = to_wide("暂停");
+            let _ = AppendMenuW(
+                hmenu,
+                MF_POPUP | if is_paused { MF_CHECKED } else { MF_UNCHECKED },
+                sub_pause.0 as usize,
+                PCWSTR(m_pause.as_ptr()),
+            );
+        }
+
+        let m_fs = to_wide("应用全屏时暂停");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if pause_on_fullscreen { MF_CHECKED } else { MF_UNCHECKED },
+            ID_PAUSE_FULLSCREEN,
+            PCWSTR(m_fs.as_ptr()),
+        );
+        let m_cam = to_wide("其他程序占用摄像头时暂停");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | if pause_on_camera_busy { MF_CHECKED } else { MF_UNCHECKED },
+            ID_PAUSE_CAM_BUSY,
+            PCWSTR(m_cam.as_ptr()),
+        );
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
         let m_log = to_wide("查看日志");
-        let _ = AppendMenuW(hmenu, MF_STRING, ID_PROBE_NOW, PCWSTR(m_probe.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_STRING, ID_OPEN_LOG, PCWSTR(m_log.as_ptr()));
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
         let m_auto = to_wide("开机自启");
         let m_exit = to_wide("退出");
@@ -324,6 +539,11 @@ fn show_context_menu(hwnd: HWND) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
+        if let Ok(mut g) = lock.lock() {
+            if let Some(c) = g.as_mut() {
+                c.active_menu = Some(hmenu.0 as isize);
+            }
+        }
         let _ = TrackPopupMenu(
             hmenu,
             TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
@@ -333,8 +553,33 @@ fn show_context_menu(hwnd: HWND) {
             hwnd,
             None,
         );
+        if let Ok(mut g) = lock.lock() {
+            if let Some(c) = g.as_mut() {
+                c.active_menu = None;
+            }
+        }
         let _ = PostMessageW(Some(hwnd), 0, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(hmenu);
+    }
+}
+
+fn mode_tooltip(keep_awake: bool, auto_lock: bool) -> &'static str {
+    match (keep_awake, auto_lock) {
+        (true, true) => "Iris: 保持亮屏 + 自动锁屏",
+        (true, false) => "Iris: 人在保持亮屏",
+        (false, true) => "Iris: 离开自动锁屏",
+        (false, false) => "Iris: 未启用任何动作",
+    }
+}
+
+fn sync_mode_state(st: &mut SharedState, was_disabled: bool) {
+    st.tooltip = mode_tooltip(st.keep_awake, st.auto_lock).into();
+    if !st.keep_awake && !st.auto_lock {
+        st.icon = IconKind::Paused;
+        st.status_text = "状态：未启用任何动作".into();
+    } else if was_disabled {
+        st.icon = IconKind::Active;
+        st.status_text = "状态：正在更新...".into();
     }
 }
 
@@ -352,33 +597,86 @@ fn handle_command(hwnd: HWND, id: usize) {
     };
 
     match id {
-        ID_MODE_FULL => {
+        ID_AWAKE_OFF => {
             let mut st = shared.lock().unwrap();
-            st.no_lock = false;
-            st.tooltip = "Iris: 自动锁屏 + 防息屏".into();
+            let was_disabled = !st.keep_awake && !st.auto_lock;
+            st.keep_awake = false;
+            sync_mode_state(&mut st, was_disabled);
         }
-        ID_MODE_AWAKE_ONLY => {
+        ID_AWAKE_15M | ID_AWAKE_30M | ID_AWAKE_60M | ID_AWAKE_120M | ID_AWAKE_180M => {
+            let mins = match id {
+                ID_AWAKE_15M => 15.0,
+                ID_AWAKE_30M => 30.0,
+                ID_AWAKE_60M => 60.0,
+                ID_AWAKE_120M => 120.0,
+                _ => 180.0,
+            };
             let mut st = shared.lock().unwrap();
-            st.no_lock = true;
-            st.tooltip = "Iris: 仅防息屏".into();
+            let was_disabled = !st.keep_awake && !st.auto_lock;
+            st.keep_awake = true;
+            st.max_hold_min = mins;
+            sync_mode_state(&mut st, was_disabled);
         }
-        ID_PAUSE_1H => {
+        ID_LOCK_OFF => {
             let mut st = shared.lock().unwrap();
-            if st.is_paused() {
-                st.paused_until = None;
-                st.icon = IconKind::Active;
-                st.status_text = "状态：已恢复检测".into();
-                st.tooltip = "Iris: 已恢复检测".into();
-            } else {
-                st.paused_until = Some(Instant::now() + Duration::from_secs(3600));
-                st.icon = IconKind::Paused;
-                st.status_text = "状态：已暂停（1 小时）".into();
-                st.tooltip = "Iris: 已暂停 1 小时".into();
-            }
+            let was_disabled = !st.keep_awake && !st.auto_lock;
+            st.auto_lock = false;
+            sync_mode_state(&mut st, was_disabled);
         }
-        ID_PROBE_NOW => {
+        ID_LOCK_1M | ID_LOCK_3M | ID_LOCK_5M | ID_LOCK_10M | ID_LOCK_15M | ID_LOCK_20M | ID_LOCK_30M => {
+            let secs = match id {
+                ID_LOCK_1M => 60.0,
+                ID_LOCK_3M => 180.0,
+                ID_LOCK_5M => 300.0,
+                ID_LOCK_10M => 600.0,
+                ID_LOCK_15M => 900.0,
+                ID_LOCK_20M => 1200.0,
+                _ => 1800.0,
+            };
             let mut st = shared.lock().unwrap();
-            st.probe_now = true;
+            let was_disabled = !st.keep_awake && !st.auto_lock;
+            st.auto_lock = true;
+            st.absent_lock_sec = secs;
+            sync_mode_state(&mut st, was_disabled);
+        }
+        ID_PAUSE_OFF => {
+            let mut st = shared.lock().unwrap();
+            st.pause = PauseState::None;
+            st.icon = IconKind::Active;
+            st.status_text = "状态：已恢复检测".into();
+            st.tooltip = mode_tooltip(st.keep_awake, st.auto_lock).into();
+        }
+        ID_PAUSE_15M | ID_PAUSE_30M | ID_PAUSE_1H | ID_PAUSE_2H | ID_PAUSE_3H => {
+            let (minutes, label): (u32, &str) = match id {
+                ID_PAUSE_15M => (15, "15 分钟"),
+                ID_PAUSE_30M => (30, "30 分钟"),
+                ID_PAUSE_1H => (60, "1 小时"),
+                ID_PAUSE_2H => (120, "2 小时"),
+                _ => (180, "3 小时"),
+            };
+            let mut st = shared.lock().unwrap();
+            st.pause = PauseState::Until {
+                until: Instant::now() + Duration::from_secs(minutes as u64 * 60),
+                minutes,
+            };
+            st.icon = IconKind::Paused;
+            st.status_text = format!("状态：已暂停（剩 {minutes} 分钟）");
+            st.tooltip = format!("Iris: 已暂停 {label}");
+        }
+        ID_PAUSE_INDEF => {
+            let mut st = shared.lock().unwrap();
+            st.pause = PauseState::Indefinite;
+            st.icon = IconKind::Paused;
+            st.status_text = "状态：已持续暂停".into();
+            st.tooltip = "Iris: 已持续暂停".into();
+        }
+        ID_PAUSE_FULLSCREEN => {
+            let mut st = shared.lock().unwrap();
+            st.pause_on_fullscreen = !st.pause_on_fullscreen;
+        }
+        ID_PAUSE_CAM_BUSY => {
+            let mut st = shared.lock().unwrap();
+            st.pause_on_camera_busy = !st.pause_on_camera_busy;
         }
         ID_OPEN_LOG => {
             let path = shared.lock().unwrap().log_path.clone();
@@ -432,6 +730,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_STATE_UPDATED => {
             update_tray_icon(hwnd, true);
+            update_active_menu_status();
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -509,6 +808,7 @@ pub fn run_tray_loop(shared: Arc<Mutex<SharedState>>) {
             icon_absent: icon_absent.0 as isize,
             icon_paused: icon_paused.0 as isize,
             wm_taskbar_created: wm_tb,
+            active_menu: None,
         };
         let _ = TRAY_CTX.set(Mutex::new(Some(ctx)));
         update_tray_icon(hwnd, false);

@@ -1,10 +1,19 @@
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tract_onnx::prelude::*;
 
-use crate::clahe::apply_clahe;
-
 const YUNET_ONNX: &[u8] = include_bytes!("../models/face_detection_yunet_2023mar.onnx");
+
+/// Approximate linear-IR -> sRGB gamma curve (x^0.45) LUT.
+static GAMMA_LUT: LazyLock<[u8; 256]> = LazyLock::new(|| {
+    let mut lut = [0u8; 256];
+    for (i, v) in lut.iter_mut().enumerate() {
+        *v = (((i as f32 / 255.0).powf(0.45)) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+    }
+    lut
+});
 
 pub const INPUT_W: usize = 640;
 /// YuNet 2023mar ONNX was exported with fixed 640x640 input shape.
@@ -50,21 +59,22 @@ impl YuNet {
         })
     }
 
-    /// Run CLAHE + YuNet on a Gray8 frame and return max face confidence score in [0.0, 1.0].
+    /// Run Gamma 0.45 + YuNet on a Gray8 frame and return max face confidence score in [0.0, 1.0].
     pub fn detect_best_score(&self, gray: &[u8], width: usize, height: usize) -> TractResult<f32> {
-        let enhanced = apply_clahe(gray, width, height, 2.0, 8, 8);
+        let lut = &*GAMMA_LUT;
 
         // Build [1, 3, INPUT_H, INPUT_W] NCHW tensor (grayscale replicated across B, G, R; 0..255)
         let plane_len = INPUT_H * INPUT_W;
         let mut input_vec = vec![0.0f32; 3 * plane_len];
         let copy_w = width.min(INPUT_W);
         let copy_h = height.min(INPUT_H);
+        let pad_left = (INPUT_W - copy_w) / 2;
         let pad_top = (INPUT_H - copy_h) / 2;
         for y in 0..copy_h {
-            let src_row = &enhanced[y * width..y * width + copy_w];
-            let dst_off = (pad_top + y) * INPUT_W;
+            let src_row = &gray[y * width..y * width + copy_w];
+            let dst_off = (pad_top + y) * INPUT_W + pad_left;
             for x in 0..copy_w {
-                let v = src_row[x] as f32;
+                let v = lut[src_row[x] as usize] as f32;
                 input_vec[dst_off + x] = v;
                 input_vec[plane_len + dst_off + x] = v;
                 input_vec[2 * plane_len + dst_off + x] = v;

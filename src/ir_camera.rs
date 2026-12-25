@@ -17,6 +17,16 @@ pub struct GrayFrame {
     pub data: Vec<u8>,
 }
 
+impl GrayFrame {
+    pub fn mean_luma(&self) -> f32 {
+        if self.data.is_empty() {
+            return 0.0;
+        }
+        let sum: u64 = self.data.iter().map(|&b| b as u64).sum();
+        sum as f32 / self.data.len() as f32
+    }
+}
+
 fn find_ir_group() -> Result<(MediaFrameSourceGroup, String)> {
     let groups = MediaFrameSourceGroup::FindAllAsync()?.join()?;
     let mut fallback: Option<(MediaFrameSourceGroup, String)> = None;
@@ -156,25 +166,38 @@ fn try_capture_with_mode(
 
     let mut frames = Vec::with_capacity(count);
     let mut seen = 0usize;
+    let mut skipped_dark = 0usize;
+    let mut last_ts: Option<i64> = None;
     let deadline = Instant::now() + timeout;
     while frames.len() < count && Instant::now() < deadline {
         if let Ok(frame) = reader.TryAcquireLatestFrame() {
-            if let Ok(vmf) = frame.VideoMediaFrame() {
-                if let Ok(sb) = vmf.SoftwareBitmap() {
-                    seen += 1;
-                    if seen > warmup_frames {
+            let ts = frame
+                .SystemRelativeTime()
+                .and_then(|r| r.Value())
+                .map(|t| t.duration)
+                .ok();
+            let is_dup = ts.is_some() && ts == last_ts;
+            if !is_dup {
+                last_ts = ts;
+                if let Ok(vmf) = frame.VideoMediaFrame() {
+                    if let Ok(sb) = vmf.SoftwareBitmap() {
                         if let Ok(gray) = software_bitmap_to_gray8(&sb) {
-                            frames.push(gray);
+                            if gray.mean_luma() < 5.0 && skipped_dark < 6 {
+                                skipped_dark += 1;
+                            } else {
+                                seen += 1;
+                                if seen > warmup_frames {
+                                    frames.push(gray);
+                                }
+                            }
                         }
                     }
                 }
             }
             let _ = frame.Close();
-            if frames.len() < count {
-                std::thread::sleep(Duration::from_millis(45));
-            }
+            std::thread::sleep(Duration::from_millis(20));
         } else {
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
